@@ -469,7 +469,14 @@ def test_guarded_write_and_initial_jurisdiction_activation_serialize(
                 "guarded request completed after reading empty history while "
                 "jurisdiction activation was still uncommitted"
             )
-            assert results["guarded"].status_code == 422, results["guarded"].text
+            if kind == "pay-run":
+                assert results["guarded"].status_code == 409, results["guarded"].text
+                assert results["guarded"].json()["detail"] == (
+                    "Employee payroll jurisdiction has no continuous coverage "
+                    "for this period."
+                )
+            else:
+                assert results["guarded"].status_code == 422, results["guarded"].text
             assert "jurisdiction" in commit_order
             if kind == "gross-up":
                 assert profile_lock_attempted.is_set(), "gross-up did not acquire the shared lock"

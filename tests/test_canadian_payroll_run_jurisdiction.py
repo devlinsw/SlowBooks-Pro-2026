@@ -37,6 +37,18 @@ def _jurisdiction(client, province, effective_from):
     )
 
 
+def _employee_province(client, employee_id, province, effective_from):
+    return client.post(
+        f"/api/settings/payroll-jurisdiction/employees/{employee_id}",
+        json={
+            "country_code": "CA",
+            "province_code": province,
+            "regulatory_scope": "provincially_regulated",
+            "effective_from": effective_from.isoformat(),
+        },
+    )
+
+
 def _run(
     client,
     employee_id,
@@ -94,6 +106,8 @@ def test_active_canadian_jurisdiction_is_blocked_before_run_stub_or_time_mutatio
     pay_date = date.today()
     configured = _jurisdiction(client, "AB", pay_date)
     assert configured.status_code == 201, configured.text
+    province = _employee_province(client, employee["id"], "AB", pay_date)
+    assert province.status_code == 201, province.text
     entry = TimeEntry(
         employee_id=employee["id"],
         date=pay_date,
@@ -119,6 +133,276 @@ def test_active_canadian_jurisdiction_is_blocked_before_run_stub_or_time_mutatio
     assert persisted_entry.pay_run_id is None
     assert persisted_entry.status is TimeEntryStatus.APPROVED
     assert persisted_entry.hours_regular == 8
+
+
+def test_canadian_midperiod_employee_province_change_fails_before_run_or_time_mutation(
+    client, db_session, monkeypatch
+):
+    from app.models.payroll import PayRun, PayStub
+    from app.models.time_entries import TimeEntry, TimeEntryStatus
+    from app.routes.payroll import runs as payroll_runs
+
+    employee = _employee(client)
+    period_start = date.today()
+    period_end = period_start + timedelta(days=2)
+    assert _jurisdiction(client, "AB", period_start).status_code == 201
+    assert _employee_province(
+        client, employee["id"], "AB", period_start
+    ).status_code == 201
+    assert _employee_province(
+        client, employee["id"], "ON", period_start + timedelta(days=1)
+    ).status_code == 201
+    entries = [
+        TimeEntry(
+            employee_id=employee["id"],
+            date=period_start,
+            hours_regular=8,
+            hours_overtime=0,
+            hours_doubletime=0,
+            status=TimeEntryStatus.APPROVED,
+        ),
+        TimeEntry(
+            employee_id=employee["id"],
+            date=period_start + timedelta(days=1),
+            hours_regular=4,
+            hours_overtime=0,
+            hours_doubletime=0,
+            status=TimeEntryStatus.SUBMITTED,
+        ),
+    ]
+    db_session.add_all(entries)
+    db_session.commit()
+    entry_ids = [entry.id for entry in entries]
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    response = _run(
+        client,
+        employee["id"],
+        period_start,
+        period_start=period_start,
+        period_end=period_end,
+        use_time_entries=True,
+    )
+
+    assert response.status_code == 409, response.text
+    assert "more than one province" in response.json()["detail"].lower()
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    persisted_entries = (
+        db_session.query(TimeEntry)
+        .filter(TimeEntry.id.in_(entry_ids))
+        .order_by(TimeEntry.date)
+        .all()
+    )
+    assert [entry.status for entry in persisted_entries] == [
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+    ]
+    assert all(entry.pay_run_id is None for entry in persisted_entries)
+
+
+@pytest.mark.parametrize(
+    "assignment_offset", [None, 1], ids=["no-history", "starts-midperiod"]
+)
+def test_canadian_incomplete_employee_province_coverage_fails_closed(
+    client, db_session, monkeypatch, assignment_offset
+):
+    from app.models.payroll import PayRun, PayStub
+    from app.models.time_entries import TimeEntry, TimeEntryStatus
+    from app.routes.payroll import runs as payroll_runs
+
+    employee = _employee(client)
+    period_start = date.today()
+    period_end = period_start + timedelta(days=2)
+    assert _jurisdiction(client, "AB", period_start).status_code == 201
+    if assignment_offset is not None:
+        configured = _employee_province(
+            client,
+            employee["id"],
+            "AB",
+            period_start + timedelta(days=assignment_offset),
+        )
+        assert configured.status_code == 201, configured.text
+    entries = [
+        TimeEntry(
+            employee_id=employee["id"],
+            date=period_start,
+            hours_regular=8,
+            hours_overtime=0,
+            hours_doubletime=0,
+            status=TimeEntryStatus.APPROVED,
+        ),
+        TimeEntry(
+            employee_id=employee["id"],
+            date=period_start + timedelta(days=1),
+            hours_regular=4,
+            hours_overtime=0,
+            hours_doubletime=0,
+            status=TimeEntryStatus.SUBMITTED,
+        ),
+    ]
+    db_session.add_all(entries)
+    db_session.commit()
+    entry_ids = [entry.id for entry in entries]
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    response = _run(
+        client,
+        employee["id"],
+        period_start,
+        period_start=period_start,
+        period_end=period_end,
+        use_time_entries=True,
+    )
+
+    assert response.status_code == 409, response.text
+    assert "continuous coverage" in response.json()["detail"].lower()
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    persisted_entries = (
+        db_session.query(TimeEntry)
+        .filter(TimeEntry.id.in_(entry_ids))
+        .order_by(TimeEntry.date)
+        .all()
+    )
+    assert [entry.status for entry in persisted_entries] == [
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+    ]
+    assert all(entry.pay_run_id is None for entry in persisted_entries)
+
+
+def test_canadian_valid_employee_provinces_keep_unsupported_response_without_writes(
+    client, db_session, monkeypatch
+):
+    from app.models.payroll import PayRun, PayStub
+    from app.models.time_entries import TimeEntry, TimeEntryStatus
+    from app.routes.payroll import runs as payroll_runs
+
+    employees = [_employee(client), _employee(client)]
+    period_start = date.today()
+    period_end = period_start + timedelta(days=2)
+    assert _jurisdiction(client, "AB", period_start).status_code == 201
+    for employee, province in zip(employees, ("AB", "ON")):
+        assignment = _employee_province(
+            client, employee["id"], province, period_start
+        )
+        assert assignment.status_code == 201, assignment.text
+    entries = []
+    for index, employee in enumerate(employees):
+        entries.extend(
+            [
+                TimeEntry(
+                    employee_id=employee["id"],
+                    date=period_start,
+                    hours_regular=8,
+                    hours_overtime=0,
+                    hours_doubletime=0,
+                    status=TimeEntryStatus.APPROVED,
+                ),
+                TimeEntry(
+                    employee_id=employee["id"],
+                    date=period_start + timedelta(days=1),
+                    hours_regular=4,
+                    hours_overtime=0,
+                    hours_doubletime=0,
+                    status=TimeEntryStatus.SUBMITTED,
+                ),
+            ]
+        )
+        history = client.get(
+            f"/api/settings/payroll-jurisdiction/employees/{employee['id']}"
+        )
+        assert history.status_code == 200, history.text
+        assert history.json()["history"][0]["province_code"] == ("AB", "ON")[index]
+    db_session.add_all(entries)
+    db_session.commit()
+    entry_ids = [entry.id for entry in entries]
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    response = client.post(
+        "/api/payroll",
+        json={
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "pay_date": period_start.isoformat(),
+            "stubs": [
+                {
+                    "employee_id": employee["id"],
+                    "gross_override": None,
+                    "hours": 8,
+                    "use_time_entries": True,
+                }
+                for employee in employees
+            ],
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert "Canadian payroll calculation support is not enabled yet" in response.json()[
+        "detail"
+    ]
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    persisted_entries = (
+        db_session.query(TimeEntry)
+        .filter(TimeEntry.id.in_(entry_ids))
+        .order_by(TimeEntry.id)
+        .all()
+    )
+    assert [entry.status for entry in persisted_entries] == [
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+    ]
+    assert all(entry.pay_run_id is None for entry in persisted_entries)
+
+
+def test_canadian_pay_run_validates_selected_employee_exists_before_unsupported_response(
+    client, db_session, monkeypatch
+):
+    from app.models.payroll import PayRun, PayStub
+    from app.routes.payroll import runs as payroll_runs
+
+    pay_date = date.today()
+    assert _jurisdiction(client, "AB", pay_date).status_code == 201
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    response = _run(client, 999999, pay_date)
+
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == "Employee 999999 not found"
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
 
 
 def test_future_only_jurisdiction_keeps_pre_start_us_pay_run_legacy_behavior(
@@ -225,6 +509,8 @@ def test_period_starting_on_or_after_canadian_activation_is_blocked(
     assert configured.status_code == 201, configured.text
     period_start = effective_from + timedelta(days=start_offset)
     period_end = period_start + timedelta(days=3)
+    province = _employee_province(client, employee["id"], "AB", period_start)
+    assert province.status_code == 201, province.text
 
     response = _run(
         client,

@@ -48,6 +48,7 @@ from app.services.payroll_jurisdiction_service import (
     is_us_payroll_period,
     resolve_company_payroll_jurisdiction,
     resolve_company_payroll_jurisdiction_for_period,
+    resolve_employee_payroll_jurisdiction,
 )
 from app.services import benefits_engine
 
@@ -321,6 +322,35 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
         jurisdiction, data.pay_date
     )
     if jurisdiction is not None:
+        checked_employee_ids = set()
+        for stub_input in data.stubs:
+            employee_id = stub_input.employee_id
+            if employee_id in checked_employee_ids:
+                continue
+            try:
+                employee = (
+                    db.query(Employee).filter(Employee.id == employee_id).first()
+                )
+                if employee is None:
+                    raise HTTPException(
+                        status_code=404, detail=f"Employee {employee_id} not found"
+                    )
+                resolve_employee_payroll_jurisdiction(
+                    db, employee_id, data.period_start, data.period_end
+                )
+            except HTTPException:
+                raise
+            except PayrollJurisdictionAmbiguous as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Employee payroll jurisdiction status is unavailable; "
+                        "pay-run creation is blocked."
+                    ),
+                ) from exc
+            checked_employee_ids.add(employee_id)
         raise HTTPException(
             status_code=422,
             detail="Canadian payroll calculation support is not enabled yet.",
