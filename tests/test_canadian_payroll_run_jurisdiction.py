@@ -76,6 +76,47 @@ def _run(
     )
 
 
+def _selected_employee_read_failure_response(client, db_session, monkeypatch, error_factory):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import event
+
+    from app.main import app
+    from app.models.payroll import PayRun, PayStub
+    from app.routes.payroll import runs as payroll_runs
+
+    pay_date = date.today() + timedelta(days=2)
+    employee = _employee(client)
+    assert _jurisdiction(client, "AB", pay_date).status_code == 201
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    engine = db_session.get_bind()
+
+    def fail_employee_read(connection, cursor, statement, parameters, context, many):
+        normalized = statement.lower()
+        if "select" in normalized and "from employees" in normalized:
+            raise error_factory(statement, parameters)
+
+    event.listen(engine, "before_cursor_execute", fail_employee_read)
+    request_client = TestClient(app, raise_server_exceptions=False)
+    request_client.cookies.update(client.cookies)
+    try:
+        response = _run(request_client, employee["id"], pay_date)
+    finally:
+        request_client.close()
+        event.remove(engine, "before_cursor_execute", fail_employee_read)
+
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    return response
+
+
 def test_us_pay_run_without_canadian_history_keeps_legacy_behavior_and_null_snapshot(
     client, db_session
 ):
@@ -378,6 +419,188 @@ def test_canadian_valid_employee_provinces_keep_unsupported_response_without_wri
         TimeEntryStatus.SUBMITTED,
     ]
     assert all(entry.pay_run_id is None for entry in persisted_entries)
+
+
+def test_later_selected_canadian_employee_without_full_coverage_fails_before_writes(
+    client, db_session, monkeypatch
+):
+    from app.models.payroll import PayRun, PayStub
+    from app.models.time_entries import TimeEntry, TimeEntryStatus
+    from app.routes.payroll import runs as payroll_runs
+
+    employees = [_employee(client), _employee(client)]
+    period_start = date.today() + timedelta(days=3)
+    period_end = period_start + timedelta(days=2)
+    assert _jurisdiction(client, "AB", period_start).status_code == 201
+    assert _employee_province(
+        client, employees[0]["id"], "AB", period_start
+    ).status_code == 201
+    assert _employee_province(
+        client, employees[1]["id"], "ON", period_start + timedelta(days=1)
+    ).status_code == 201
+
+    entries = [
+        TimeEntry(
+            employee_id=employee["id"],
+            date=period_start + timedelta(days=offset),
+            hours_regular=8,
+            hours_overtime=0,
+            hours_doubletime=0,
+            status=status,
+        )
+        for employee in employees
+        for offset, status in ((0, TimeEntryStatus.APPROVED), (1, TimeEntryStatus.SUBMITTED))
+    ]
+    db_session.add_all(entries)
+    db_session.commit()
+    entry_ids = [entry.id for entry in entries]
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    response = client.post(
+        "/api/payroll",
+        json={
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "pay_date": period_start.isoformat(),
+            "stubs": [
+                {
+                    "employee_id": employee["id"],
+                    "gross_override": None,
+                    "hours": 8,
+                    "use_time_entries": True,
+                }
+                for employee in employees
+            ],
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    assert "continuous coverage" in response.json()["detail"].lower()
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    persisted_entries = (
+        db_session.query(TimeEntry)
+        .filter(TimeEntry.id.in_(entry_ids))
+        .order_by(TimeEntry.id)
+        .all()
+    )
+    assert [entry.status for entry in persisted_entries] == [
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+        TimeEntryStatus.APPROVED,
+        TimeEntryStatus.SUBMITTED,
+    ]
+    assert all(entry.pay_run_id is None for entry in persisted_entries)
+
+
+def test_multi_employee_canadian_validation_batches_employee_and_history_selects(
+    client, db_session, monkeypatch
+):
+    from sqlalchemy import event
+
+    from app.models.payroll import PayRun, PayStub
+    from app.models.time_entries import TimeEntry
+    from app.routes.payroll import runs as payroll_runs
+
+    employees = [_employee(client) for _ in range(4)]
+    period_start = date.today() + timedelta(days=3)
+    period_end = period_start + timedelta(days=2)
+    assert _jurisdiction(client, "AB", period_start).status_code == 201
+    for index, employee in enumerate(employees):
+        province = ("AB", "BC", "ON", "SK")[index]
+        assert _employee_province(
+            client, employee["id"], province, period_start
+        ).status_code == 201
+
+    calculator_calls = []
+    real_calculator = payroll_runs.calculate_withholdings
+
+    def calculator_spy(*args, **kwargs):
+        calculator_calls.append((args, kwargs))
+        return real_calculator(*args, **kwargs)
+
+    monkeypatch.setattr(payroll_runs, "calculate_withholdings", calculator_spy)
+    select_counts = {"employees": 0, "employee_payroll_jurisdictions": 0}
+
+    def count_jurisdiction_selects(connection, cursor, statement, parameters, context, many):
+        normalized = statement.lower()
+        if "select" not in normalized:
+            return
+        for table in select_counts:
+            if f"from {table}" in normalized:
+                select_counts[table] += 1
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", count_jurisdiction_selects)
+    try:
+        response = client.post(
+            "/api/payroll",
+            json={
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+                "pay_date": period_start.isoformat(),
+                "stubs": [
+                    {
+                        "employee_id": employee["id"],
+                        "gross_override": 1000,
+                        "hours": 0,
+                        "use_time_entries": False,
+                    }
+                    for employee in employees
+                ],
+            },
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", count_jurisdiction_selects)
+
+    assert response.status_code == 422, response.text
+    assert "Canadian payroll calculation support is not enabled yet" in response.json()[
+        "detail"
+    ]
+    assert select_counts == {
+        "employees": 1,
+        "employee_payroll_jurisdictions": 1,
+    }, select_counts
+    assert calculator_calls == []
+    assert db_session.query(PayRun).count() == 0
+    assert db_session.query(PayStub).count() == 0
+    assert db_session.query(TimeEntry).count() == 0
+
+
+def test_unexpected_employee_read_error_surfaces_as_server_error(client, db_session, monkeypatch):
+    response = _selected_employee_read_failure_response(
+        client,
+        db_session,
+        monkeypatch,
+        lambda _statement, _parameters: RuntimeError("unexpected employee read defect"),
+    )
+
+    assert response.status_code == 500, response.text
+
+
+def test_employee_database_read_error_keeps_generic_503(client, db_session, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    response = _selected_employee_read_failure_response(
+        client,
+        db_session,
+        monkeypatch,
+        lambda statement, parameters: OperationalError(
+            statement, parameters, RuntimeError("simulated database read failure")
+        ),
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == (
+        "Employee payroll jurisdiction status is unavailable; pay-run creation is blocked."
+    )
 
 
 def test_canadian_pay_run_validates_selected_employee_exists_before_unsupported_response(

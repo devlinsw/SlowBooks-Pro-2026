@@ -203,6 +203,58 @@ def test_employee_resolver_rejects_period_without_continuous_coverage(
         )
 
 
+def test_batched_employee_resolver_uses_single_employee_coverage_rules(db_session):
+    from app.services.payroll_jurisdiction_service import (
+        PayrollJurisdictionAmbiguous,
+        add_employee_payroll_jurisdiction,
+        resolve_employee_payroll_jurisdiction,
+        resolve_employee_payroll_jurisdictions_for_period,
+    )
+
+    today = date.today()
+    period_end = today + timedelta(days=2)
+    covered = _employee(db_session, "Covered", "Employee")
+    changing = _employee(db_session, "Changing", "Employee")
+    uncovered = _employee(db_session, "Uncovered", "Employee")
+    covered_id = cast(int, covered.id)
+    changing_id = cast(int, changing.id)
+    uncovered_id = cast(int, uncovered.id)
+    _company_mode(db_session, today)
+    for employee_id, province, effective_from in (
+        (covered_id, "AB", today),
+        (changing_id, "AB", today),
+        (changing_id, "ON", today + timedelta(days=1)),
+        (uncovered_id, "BC", today + timedelta(days=1)),
+    ):
+        add_employee_payroll_jurisdiction(
+            db_session,
+            employee_id=employee_id,
+            country_code="CA",
+            province_code=province,
+            regulatory_scope="provincially_regulated",
+            effective_from=effective_from,
+        )
+
+    resolved = resolve_employee_payroll_jurisdictions_for_period(
+        db_session, [covered_id], today, period_end
+    )
+    assert resolved[covered_id].province_code == "AB"
+
+    for employee_id, message in (
+        (changing_id, "More than one province"),
+        (uncovered_id, "continuous coverage"),
+    ):
+        with pytest.raises(PayrollJurisdictionAmbiguous, match=message) as batch_error:
+            resolve_employee_payroll_jurisdictions_for_period(
+                db_session, [employee_id], today, period_end
+            )
+        with pytest.raises(PayrollJurisdictionAmbiguous, match=message) as single_error:
+            resolve_employee_payroll_jurisdiction(
+                db_session, employee_id, today, period_end
+            )
+        assert str(batch_error.value) == str(single_error.value)
+
+
 def test_employee_province_history_dates_are_prospective_and_contiguous(
     client, db_session
 ):

@@ -23,6 +23,7 @@ SUPPORTED_PROVINCES = frozenset({"AB", "BC", "MB", "NB", "NL", "NS", "ON", "PE",
 SUPPORTED_SCOPE = "provincially_regulated"
 MIN_EFFECTIVE_DATE = date(2026, 1, 1)
 _GUARD_TRANSACTION_INFO_KEY = "payroll_jurisdiction_guard_transaction"
+_EMPLOYEE_JURISDICTION_QUERY_CHUNK_SIZE = 500
 
 
 class PayrollJurisdictionLockUnsupported(RuntimeError):
@@ -96,6 +97,14 @@ class EmployeePayrollJurisdictionConflict(PayrollJurisdictionConflict):
 
 class EmployeePayrollJurisdictionAmbiguous(PayrollJurisdictionAmbiguous):
     """An employee province cannot be resolved for the requested period."""
+
+
+class EmployeePayrollJurisdictionEmployeeNotFound(LookupError):
+    """A selected employee ID does not exist."""
+
+    def __init__(self, employee_id: int):
+        self.employee_id = employee_id
+        super().__init__(employee_id)
 
 
 @dataclass(frozen=True)
@@ -526,6 +535,17 @@ def resolve_employee_payroll_jurisdiction(
     if period_start > period_end:
         raise PayrollJurisdictionError("period_start must be on or before period_end.")
     history = _ordered_employee_history(db, employee_id)
+    return _resolve_employee_payroll_jurisdiction_history(
+        history, period_start, period_end
+    )
+
+
+def _resolve_employee_payroll_jurisdiction_history(
+    history, period_start: date, period_end: date
+):
+    """Apply the shared full-period coverage rules to one ordered history."""
+    if period_start > period_end:
+        raise PayrollJurisdictionError("period_start must be on or before period_end.")
     _validate_employee_history(history)
     cursor = period_start
     provinces = set()
@@ -564,3 +584,56 @@ def resolve_employee_payroll_jurisdiction(
             "More than one province intersects the employee's pay period."
         )
     return first
+
+
+def resolve_employee_payroll_jurisdictions_for_period(
+    db, employee_ids, period_start: date, period_end: date
+):
+    """Resolve multiple employees from batched existence and history reads.
+
+    Employee IDs are processed in their first-selected order. SQL ``IN`` lists
+    are chunked conservatively for dialect bind-parameter limits, and each
+    employee's ordered history is passed through the same pure resolver used
+    by the single-employee entry point.
+    """
+    if period_start > period_end:
+        raise PayrollJurisdictionError("period_start must be on or before period_end.")
+    ordered_ids = list(dict.fromkeys(employee_ids))
+    existing_ids = set()
+    for offset in range(0, len(ordered_ids), _EMPLOYEE_JURISDICTION_QUERY_CHUNK_SIZE):
+        batch = ordered_ids[
+            offset : offset + _EMPLOYEE_JURISDICTION_QUERY_CHUNK_SIZE
+        ]
+        existing_ids.update(
+            row[0]
+            for row in db.query(Employee.id).filter(Employee.id.in_(batch)).all()
+        )
+
+    for employee_id in ordered_ids:
+        if employee_id not in existing_ids:
+            raise EmployeePayrollJurisdictionEmployeeNotFound(employee_id)
+
+    histories = {employee_id: [] for employee_id in ordered_ids}
+    for offset in range(0, len(ordered_ids), _EMPLOYEE_JURISDICTION_QUERY_CHUNK_SIZE):
+        batch = ordered_ids[
+            offset : offset + _EMPLOYEE_JURISDICTION_QUERY_CHUNK_SIZE
+        ]
+        rows = (
+            db.query(EmployeePayrollJurisdiction)
+            .filter(EmployeePayrollJurisdiction.employee_id.in_(batch))
+            .order_by(
+                EmployeePayrollJurisdiction.employee_id.asc(),
+                EmployeePayrollJurisdiction.effective_from.asc(),
+                EmployeePayrollJurisdiction.id.asc(),
+            )
+            .all()
+        )
+        for row in rows:
+            histories[row.employee_id].append(row)
+
+    return {
+        employee_id: _resolve_employee_payroll_jurisdiction_history(
+            histories[employee_id], period_start, period_end
+        )
+        for employee_id in ordered_ids
+    }
