@@ -13,6 +13,7 @@ exists.
 | [accountant-sharing.md](accountant-sharing.md) | DESIGN — two candidate architectures, neither chosen (2026-08-13) |
 | [canada.md](canada.md) | PARKED — other Canada topics; payroll scope superseded (2026-09-03) |
 | [canadian-payroll.md](canadian-payroll.md) | OWNER-APPROVED SCOPE — implementation in progress; not release-ready (2026-10-22) |
+| [canadian-payroll-cutover-checklist.md](canadian-payroll-cutover-checklist.md) | DRAFT ROLLOUT TEMPLATE — K3/K6 and operator evidence gates remain open (2026-12-11) |
 
 A parked design is not a backlog item. If one of these gets built it will be
 because someone asked for it, not because it was written down.
